@@ -22,7 +22,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // ─── Cloudinary URLs ─────────────────────────────────────────────
     const CLOUDINARY_BASE = 'https://res.cloudinary.com/dyy8mqxwi/image/upload/';
     const THUMB_TRANSFORM = 'w_800,q_auto,f_auto';
-    const PREVIEW_TRANSFORM = 'c_limit,w_2200,q_auto:good,f_auto';
+    const PREVIEW_TRANSFORM = 'c_limit,w_2600,q_auto:best,f_auto';
 
     // ─── State ───────────────────────────────────────────────────────
     let currentFilter = 'all';
@@ -31,9 +31,8 @@ document.addEventListener('DOMContentLoaded', () => {
     let modalIndex = -1;
     let currentModalFilename = '';
     let displaySourceFilename = '';
-    let zoomSourceFilename = '';
     let displayLoader = null;
-    let zoomLoader = null;
+    let displayLoadTimer = null;
     let isZoomed = false;
 
     // ─── Prefetch state ──────────────────────────────────────────────
@@ -51,7 +50,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // Image() doesn't expose Content-Length, so we sample a handful of files
     // with HEAD-style fetches up front and use the running average as the
     // per-entry estimate in the cache-size readout.
-    let avgBytes = 650_000;              // initial guess (~w_2200 preview)
+    let avgBytes = 900_000;              // initial guess (~w_2600 preview)
     const sampledSizes = [];             // running samples to refine avgBytes
     const debugStats = {
         hits: 0,          // modal images that were already prefetched
@@ -181,25 +180,23 @@ document.addEventListener('DOMContentLoaded', () => {
         if (currentList.length === 0) return;
         for (let i = 1; i <= back; i++) {
             const idx = (index - i + currentList.length) % currentList.length;
-            // immediate neighbor (±1) gets high priority so it beats deeper prefetches
-            prefetch(currentList[idx]?.filename, i === 1 ? 'high' : 'low');
+            prefetch(currentList[idx]?.filename, 'low');
         }
         for (let i = 1; i <= forward; i++) {
             const idx = (index + i) % currentList.length;
-            prefetch(currentList[idx]?.filename, i === 1 ? 'high' : 'low');
+            prefetch(currentList[idx]?.filename, 'low');
         }
     }
 
     // Pre-click warmup: triggered on hover / touchstart over a grid tile.
-    // Fetches the target image + its immediate neighbors at high priority so
-    // the modal opens to a cached image and "next" is already in flight.
+    // Prioritize the target image while warming its immediate neighbors.
     function warmupAroundIndex(index) {
         if (currentList.length === 0) return;
         prefetch(currentList[index]?.filename, 'high');
         const next = (index + 1) % currentList.length;
         const prev = (index - 1 + currentList.length) % currentList.length;
-        prefetch(currentList[next]?.filename, 'high');
-        prefetch(currentList[prev]?.filename, 'high');
+        prefetch(currentList[next]?.filename, 'low');
+        prefetch(currentList[prev]?.filename, 'low');
     }
 
     function syncHashToCurrent() {
@@ -230,26 +227,41 @@ document.addEventListener('DOMContentLoaded', () => {
         else debugStats.misses++;
         renderDebug();
         resetZoom();
+        cancelDisplayLoad();
         currentModalFilename = data.filename;
-        displaySourceFilename = '';
-        zoomSourceFilename = '';
-        displayLoader = null;
-        zoomLoader = null;
 
         spinner.hidden = true;
-        modalImage.onload = null;
-        modalImage.onerror = null;
+        modalImage.onload = () => {
+            // Let the preview paint before starting the much larger original.
+            displayLoadTimer = setTimeout(() => loadDisplaySource(data.filename), 150);
+        };
+        modalImage.onerror = () => loadDisplaySource(data.filename, 'high');
         modalImage.removeAttribute('sizes');
         modalImage.removeAttribute('srcset');
         modalImage.src = previewSrc(data.filename);
         modalImage.alt = captionFor(data.filename);
         modalImage.style.opacity = '1';
-
-        loadDisplaySource(data.filename);
     }
 
-    function loadDisplaySource(filename) {
-        if (!filename || displaySourceFilename === filename) return;
+    function cancelDisplayLoad() {
+        clearTimeout(displayLoadTimer);
+        displayLoadTimer = null;
+        if (displayLoader) {
+            displayLoader.onload = null;
+            displayLoader.onerror = null;
+            displayLoader.removeAttribute('src');
+        }
+        displayLoader = null;
+        displaySourceFilename = '';
+    }
+
+    function loadDisplaySource(filename, priority = 'low') {
+        if (!filename || currentModalFilename !== filename) return;
+        clearTimeout(displayLoadTimer);
+        if (displaySourceFilename === filename) {
+            if (priority === 'high' && displayLoader) displayLoader.fetchPriority = 'high';
+            return;
+        }
         displaySourceFilename = filename;
 
         const sharp = new Image();
@@ -257,20 +269,40 @@ document.addEventListener('DOMContentLoaded', () => {
         displayLoader = sharp;
         sharp.decoding = 'async';
         if ('fetchPriority' in sharp) {
-            sharp.fetchPriority = 'high';
+            sharp.fetchPriority = priority;
         }
-        sharp.onload = () => {
-            if (currentModalFilename !== filename) return;
+        sharp.onload = async () => {
+            try {
+                await sharp.decode();
+            } catch {
+                if (displayLoader === sharp) {
+                    displaySourceFilename = '';
+                    displayLoader = null;
+                }
+                return;
+            }
+            if (currentModalFilename !== filename || displayLoader !== sharp) return;
             if (modalImage.src === zoomSrc(filename) || modalImage.currentSrc === zoomSrc(filename)) return;
 
+            modalImage.onload = null;
+            modalImage.onerror = null;
             modalImage.removeAttribute('sizes');
             modalImage.removeAttribute('srcset');
             modalImage.src = fullSource;
+        };
+        sharp.onerror = () => {
+            if (displayLoader !== sharp) return;
+            displaySourceFilename = '';
+            displayLoader = null;
         };
         sharp.src = fullSource;
     }
 
     function closeModal() {
+        currentModalFilename = '';
+        cancelDisplayLoad();
+        modalImage.onload = null;
+        modalImage.onerror = null;
         modal.classList.remove('show');
         modal.setAttribute('aria-hidden', 'true');
         document.body.style.overflow = '';
@@ -368,6 +400,7 @@ document.addEventListener('DOMContentLoaded', () => {
     let lastTapY = 0;
     let suppressClickUntil = 0;
     let suppressSwipeUntil = 0;
+    let imageTouch = null;
 
     function clamp(value, min, max) {
         return Math.max(min, Math.min(max, value));
@@ -387,12 +420,23 @@ document.addEventListener('DOMContentLoaded', () => {
     function baseImageGeometry() {
         const rect = modalImage.getBoundingClientRect();
         const scale = zoom.scale || 1;
+        // object-fit leaves empty space inside the full-size image element.
+        const fit = modalImage.naturalWidth && modalImage.naturalHeight
+            ? Math.min(rect.width / scale / modalImage.naturalWidth,
+                rect.height / scale / modalImage.naturalHeight)
+            : 0;
         return {
-            width: rect.width / scale,
-            height: rect.height / scale,
+            width: modalImage.naturalWidth * fit,
+            height: modalImage.naturalHeight * fit,
             centerX: rect.left + rect.width / 2 - zoom.x,
             centerY: rect.top + rect.height / 2 - zoom.y
         };
+    }
+
+    function isOnPhoto(x, y) {
+        const base = baseImageGeometry();
+        return Math.abs(x - base.centerX - zoom.x) <= base.width * zoom.scale / 2
+            && Math.abs(y - base.centerY - zoom.y) <= base.height * zoom.scale / 2;
     }
 
     function clampZoomPosition(base = baseImageGeometry()) {
@@ -413,7 +457,9 @@ document.addEventListener('DOMContentLoaded', () => {
         modalImage.style.transition = animate
             ? 'opacity 0.25s ease, transform 0.22s ease'
             : 'opacity 0.25s ease';
-        modalImage.style.transform = `translate3d(${zoom.x}px, ${zoom.y}px, 0) scale(${zoom.scale})`;
+        modalImage.style.transform = isZoomed
+            ? `translate(${zoom.x}px, ${zoom.y}px) scale(${zoom.scale})`
+            : 'none';
         modalImage.style.cursor = isZoomed ? 'zoom-out' : 'zoom-in';
     }
 
@@ -424,6 +470,8 @@ document.addEventListener('DOMContentLoaded', () => {
         isZoomed = false;
         panStart = null;
         pinchStart = null;
+        imageTouch = null;
+        lastTapTime = 0;
         applyZoom({ animate });
     }
 
@@ -448,29 +496,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function ensureZoomSource() {
         const data = currentList[modalIndex];
-        if (!data || zoomSourceFilename === data.filename) return;
-
-        const fullZoomSrc = zoomSrc(data.filename);
-        if (modalImage.src === fullZoomSrc || modalImage.currentSrc === fullZoomSrc) {
-            zoomSourceFilename = data.filename;
-            return;
-        }
-
-        zoomSourceFilename = data.filename;
-        const hiRes = new Image();
-        zoomLoader = hiRes;
-        hiRes.decoding = 'async';
-        if ('fetchPriority' in hiRes) {
-            hiRes.fetchPriority = 'high';
-        }
-        hiRes.onload = () => {
-            if (currentModalFilename === data.filename) {
-                modalImage.removeAttribute('sizes');
-                modalImage.removeAttribute('srcset');
-                modalImage.src = fullZoomSrc;
-            }
-        };
-        hiRes.src = fullZoomSrc;
+        if (data) loadDisplaySource(data.filename, 'high');
     }
 
     function panBy(deltaX, deltaY) {
@@ -483,6 +509,10 @@ document.addEventListener('DOMContentLoaded', () => {
     modalImage.addEventListener('click', (event) => {
         event.stopPropagation();
         if (Date.now() < suppressClickUntil) return;
+        if (!isOnPhoto(event.clientX, event.clientY)) {
+            closeModal();
+            return;
+        }
         if (isZoomed) {
             resetZoom({ animate: true });
         } else {
@@ -491,8 +521,17 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     modalImage.addEventListener('touchstart', (event) => {
+        if (event.touches.length === 1) {
+            const touch = event.touches[0];
+            imageTouch = {
+                x: touch.clientX, y: touch.clientY, time: Date.now(),
+                inside: isOnPhoto(touch.clientX, touch.clientY), moved: false
+            };
+        }
+        if (!imageTouch?.inside) return;
         if (event.touches.length === 2) {
             event.preventDefault();
+            imageTouch.moved = true;
             pinchStart = {
                 distance: distance(event.touches[0], event.touches[1]),
                 scale: zoom.scale
@@ -511,6 +550,13 @@ document.addEventListener('DOMContentLoaded', () => {
     }, { passive: false });
 
     modalImage.addEventListener('touchmove', (event) => {
+        if (imageTouch && event.touches.length) {
+            const touch = event.touches[0];
+            if (Math.hypot(touch.clientX - imageTouch.x, touch.clientY - imageTouch.y) > 12) {
+                imageTouch.moved = true;
+            }
+        }
+        if (!imageTouch?.inside) return;
         if (event.touches.length === 2 && pinchStart) {
             event.preventDefault();
             const center = midpoint(event.touches[0], event.touches[1]);
@@ -532,6 +578,20 @@ document.addEventListener('DOMContentLoaded', () => {
     }, { passive: false });
 
     modalImage.addEventListener('touchend', (event) => {
+        if (!imageTouch) return;
+        const endedTouch = event.changedTouches[0];
+        const isTap = !imageTouch.moved && event.touches.length === 0
+            && Date.now() - imageTouch.time < 350 && endedTouch
+            && Math.hypot(endedTouch.clientX - imageTouch.x, endedTouch.clientY - imageTouch.y) < 12;
+        if (!imageTouch.inside) {
+            if (event.touches.length === 0) imageTouch = null;
+            if (isTap) {
+                event.preventDefault();
+                closeModal();
+                suppressClickUntil = Date.now() + 500;
+            }
+            return;
+        }
         if (event.touches.length < 2) {
             pinchStart = null;
         }
@@ -542,7 +602,11 @@ document.addEventListener('DOMContentLoaded', () => {
             panStart = null;
         }
 
-        if (event.changedTouches.length === 1 && event.touches.length === 0) {
+        if (event.touches.length === 0) {
+            imageTouch = null;
+            suppressClickUntil = Date.now() + 350;
+        }
+        if (isTap && event.changedTouches.length === 1) {
             const touch = event.changedTouches[0];
             const now = Date.now();
             suppressClickUntil = now + 350;
@@ -565,6 +629,15 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }, { passive: false });
 
+    modalImage.addEventListener('touchcancel', () => {
+        imageTouch = null;
+        panStart = null;
+        pinchStart = null;
+        lastTapTime = 0;
+        suppressClickUntil = Date.now() + 500;
+        suppressSwipeUntil = Date.now() + 500;
+    });
+
     // ─── Keyboard ─────────────────────────────────────────────────────
     document.addEventListener('keydown', (e) => {
         if (!modal.classList.contains('show')) return;
@@ -581,6 +654,7 @@ document.addEventListener('DOMContentLoaded', () => {
     let swipeStartY = 0;
     let swipeStartTime = 0;
     modal.addEventListener('touchstart', (e) => {
+        swipeStartTime = 0;
         if (Date.now() < suppressSwipeUntil || isZoomed || e.touches.length > 1) return;
         swipeStartX = e.touches[0].clientX;
         swipeStartY = e.touches[0].clientY;
@@ -588,12 +662,14 @@ document.addEventListener('DOMContentLoaded', () => {
     }, { passive: true });
 
     modal.addEventListener('touchend', (e) => {
-        if (Date.now() < suppressSwipeUntil || isZoomed) return;
+        if (!swipeStartTime || Date.now() < suppressSwipeUntil || isZoomed || e.touches.length) return;
         const dx = e.changedTouches[0].clientX - swipeStartX;
         const dy = e.changedTouches[0].clientY - swipeStartY;
         const dt = Date.now() - swipeStartTime;
+        swipeStartTime = 0;
         if (dt < 600 && Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy)) {
             navigate(dx < 0 ? 'next' : 'prev');
+            suppressClickUntil = Date.now() + 500;
         }
     }, { passive: true });
 

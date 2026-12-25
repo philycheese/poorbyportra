@@ -205,7 +205,6 @@ button {
     -webkit-user-select: none;
     -webkit-user-drag: none;
     touch-action: none;
-    will-change: transform;
 }
 
 .modal-close,
