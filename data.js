@@ -622,6 +622,5 @@ window.PORTRA_IMAGES = [
     { filename: 'export-585.jpg', categories: ['all'] },
     { filename: 'export-586.jpg', categories: ['all'] },
     { filename: 'export-587.jpg', categories: ['all'] },
-    { filename: 'export-588.jpg', categories: ['all'] },
-    { filename: 'export-589.jpg', categories: ['all'] }
+    { filename: 'export-588.jpg', categories: ['all'] }
 ];
