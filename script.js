@@ -14,6 +14,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const modal = document.getElementById('modal');
     const modalImage = document.getElementById('modal-image');
+    const modalStage = document.querySelector('.modal-stage');
     const modalClose = document.querySelector('.modal-close');
     const modalPrev = document.querySelector('.modal-nav-prev');
     const modalNext = document.querySelector('.modal-nav-next');
@@ -34,6 +35,8 @@ document.addEventListener('DOMContentLoaded', () => {
     let displayLoader = null;
     let displayLoadTimer = null;
     let isZoomed = false;
+    let galleryScrollY = 0;
+    let viewportFrame = 0;
 
     // ─── Prefetch state ──────────────────────────────────────────────
     const PREFETCH_CACHE_CAP = 60;       // max distinct URLs we've kicked off
@@ -210,15 +213,44 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // ─── Modal ───────────────────────────────────────────────────────
     function openModal(index) {
+        if (!modal.classList.contains('show')) {
+            galleryScrollY = window.scrollY;
+            document.body.style.setProperty('--gallery-scroll-top', `-${galleryScrollY}px`);
+            document.body.classList.add('viewer-open');
+        }
         modalIndex = index;
         navHistory.length = 0; // reset direction confidence on fresh open
         showModalImage();
         modal.classList.add('show');
         modal.setAttribute('aria-hidden', 'false');
-        document.body.style.overflow = 'hidden';
+        syncViewerViewport();
+        scheduleViewportSync();
         syncHashToCurrent();
         prefetchAround(modalIndex, NEAR_DEPTH, NEAR_DEPTH);
     }
+
+    function syncViewerViewport() {
+        if (!modal.classList.contains('show')) return;
+        const viewport = window.visualViewport;
+        modal.style.setProperty('--viewer-top', `${viewport?.offsetTop || 0}px`);
+        modal.style.setProperty('--viewer-left', `${viewport?.offsetLeft || 0}px`);
+        modal.style.setProperty('--viewer-width', `${viewport?.width || window.innerWidth}px`);
+        modal.style.setProperty('--viewer-height', `${viewport?.height || window.innerHeight}px`);
+        clampZoomPosition();
+        applyZoom();
+    }
+
+    function scheduleViewportSync() {
+        if (!modal.classList.contains('show') || viewportFrame) return;
+        viewportFrame = requestAnimationFrame(() => {
+            viewportFrame = 0;
+            syncViewerViewport();
+        });
+    }
+
+    window.addEventListener('resize', scheduleViewportSync);
+    window.visualViewport?.addEventListener('resize', scheduleViewportSync);
+    window.visualViewport?.addEventListener('scroll', scheduleViewportSync);
 
     function showModalImage() {
         const data = currentList[modalIndex];
@@ -305,7 +337,11 @@ document.addEventListener('DOMContentLoaded', () => {
         modalImage.onerror = null;
         modal.classList.remove('show');
         modal.setAttribute('aria-hidden', 'true');
-        document.body.style.overflow = '';
+        cancelAnimationFrame(viewportFrame);
+        viewportFrame = 0;
+        document.body.classList.remove('viewer-open');
+        document.body.style.removeProperty('--gallery-scroll-top');
+        window.scrollTo(0, galleryScrollY);
         resetZoom();
         if (location.hash) {
             history.replaceState(null, '', location.pathname);
@@ -418,29 +454,31 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function baseImageGeometry() {
-        const rect = modalImage.getBoundingClientRect();
-        const scale = zoom.scale || 1;
-        // object-fit leaves empty space inside the full-size image element.
+        // Measure the untransformed stage so an in-progress animation cannot
+        // change the coordinate system used by the next touch event.
+        const rect = modalStage.getBoundingClientRect();
         const fit = modalImage.naturalWidth && modalImage.naturalHeight
-            ? Math.min(rect.width / scale / modalImage.naturalWidth,
-                rect.height / scale / modalImage.naturalHeight)
+            ? Math.min(rect.width / modalImage.naturalWidth,
+                rect.height / modalImage.naturalHeight)
             : 0;
         return {
             width: modalImage.naturalWidth * fit,
             height: modalImage.naturalHeight * fit,
-            centerX: rect.left + rect.width / 2 - zoom.x,
-            centerY: rect.top + rect.height / 2 - zoom.y
+            centerX: rect.left + rect.width / 2,
+            centerY: rect.top + rect.height / 2
         };
     }
 
     function isOnPhoto(x, y) {
-        const base = baseImageGeometry();
-        return Math.abs(x - base.centerX - zoom.x) <= base.width * zoom.scale / 2
-            && Math.abs(y - base.centerY - zoom.y) <= base.height * zoom.scale / 2;
+        const rect = modalImage.getBoundingClientRect();
+        if (!modalImage.naturalWidth || !modalImage.naturalHeight) return false;
+        const fit = Math.min(rect.width / modalImage.naturalWidth, rect.height / modalImage.naturalHeight);
+        return Math.abs(x - rect.left - rect.width / 2) <= modalImage.naturalWidth * fit / 2
+            && Math.abs(y - rect.top - rect.height / 2) <= modalImage.naturalHeight * fit / 2;
     }
 
     function clampZoomPosition(base = baseImageGeometry()) {
-        const stageRect = modal.querySelector('.modal-stage').getBoundingClientRect();
+        const stageRect = modalStage.getBoundingClientRect();
         const maxX = Math.max(0, (base.width * zoom.scale - stageRect.width) / 2);
         const maxY = Math.max(0, (base.height * zoom.scale - stageRect.height) / 2);
         zoom.x = clamp(zoom.x, -maxX, maxX);
@@ -461,6 +499,7 @@ document.addEventListener('DOMContentLoaded', () => {
             ? `translate(${zoom.x}px, ${zoom.y}px) scale(${zoom.scale})`
             : 'none';
         modalImage.style.cursor = isZoomed ? 'zoom-out' : 'zoom-in';
+        modal.classList.toggle('is-zoomed', isZoomed);
     }
 
     function resetZoom({ animate = false } = {}) {
@@ -499,6 +538,14 @@ document.addEventListener('DOMContentLoaded', () => {
         if (data) loadDisplaySource(data.filename, 'high');
     }
 
+    function doubleTapScale() {
+        const base = baseImageGeometry();
+        if (!base.width || !base.height) return DOUBLE_TAP_ZOOM;
+        const stageRect = modalStage.getBoundingClientRect();
+        return clamp(Math.max(DOUBLE_TAP_ZOOM,
+            stageRect.width / base.width, stageRect.height / base.height), MIN_ZOOM, MAX_ZOOM);
+    }
+
     function panBy(deltaX, deltaY) {
         zoom.x += deltaX;
         zoom.y += deltaY;
@@ -516,11 +563,11 @@ document.addEventListener('DOMContentLoaded', () => {
         if (isZoomed) {
             resetZoom({ animate: true });
         } else {
-            zoomTo(DOUBLE_TAP_ZOOM, event.clientX, event.clientY, { animate: true });
+            zoomTo(doubleTapScale(), event.clientX, event.clientY, { animate: true });
         }
     });
 
-    modalImage.addEventListener('touchstart', (event) => {
+    modalStage.addEventListener('touchstart', (event) => {
         if (event.touches.length === 1) {
             const touch = event.touches[0];
             imageTouch = {
@@ -528,20 +575,28 @@ document.addEventListener('DOMContentLoaded', () => {
                 inside: isOnPhoto(touch.clientX, touch.clientY), moved: false
             };
         }
-        if (!imageTouch?.inside) return;
         if (event.touches.length === 2) {
+            const base = baseImageGeometry();
+            if (!base.width || !base.height) return;
+            const center = midpoint(event.touches[0], event.touches[1]);
             event.preventDefault();
+            imageTouch ||= { x: center.x, y: center.y, time: Date.now() };
+            imageTouch.inside = true;
             imageTouch.moved = true;
             pinchStart = {
-                distance: distance(event.touches[0], event.touches[1]),
-                scale: zoom.scale
+                distance: Math.max(1, distance(event.touches[0], event.touches[1])),
+                scale: zoom.scale,
+                imageX: (center.x - base.centerX - zoom.x) / (base.width * zoom.scale),
+                imageY: (center.y - base.centerY - zoom.y) / (base.height * zoom.scale)
             };
             panStart = null;
+            lastTapTime = 0;
             suppressClickUntil = Date.now() + 500;
             suppressSwipeUntil = Date.now() + 500;
             return;
         }
 
+        if (!imageTouch?.inside && !isZoomed) return;
         if (event.touches.length === 1 && isZoomed) {
             const touch = event.touches[0];
             panStart = { x: touch.clientX, y: touch.clientY };
@@ -549,19 +604,26 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }, { passive: false });
 
-    modalImage.addEventListener('touchmove', (event) => {
+    modalStage.addEventListener('touchmove', (event) => {
         if (imageTouch && event.touches.length) {
             const touch = event.touches[0];
             if (Math.hypot(touch.clientX - imageTouch.x, touch.clientY - imageTouch.y) > 12) {
                 imageTouch.moved = true;
+                lastTapTime = 0;
             }
         }
-        if (!imageTouch?.inside) return;
+        if (!imageTouch?.inside && !isZoomed) return;
         if (event.touches.length === 2 && pinchStart) {
             event.preventDefault();
             const center = midpoint(event.touches[0], event.touches[1]);
             const ratio = distance(event.touches[0], event.touches[1]) / pinchStart.distance;
-            zoomTo(pinchStart.scale * ratio, center.x, center.y);
+            const base = baseImageGeometry();
+            zoom.scale = clamp(pinchStart.scale * ratio, MIN_ZOOM, MAX_ZOOM);
+            zoom.x = center.x - base.centerX - pinchStart.imageX * base.width * zoom.scale;
+            zoom.y = center.y - base.centerY - pinchStart.imageY * base.height * zoom.scale;
+            if (zoom.scale > MIN_ZOOM + 0.01) ensureZoomSource();
+            clampZoomPosition(base);
+            applyZoom();
             suppressClickUntil = Date.now() + 500;
             suppressSwipeUntil = Date.now() + 500;
             return;
@@ -577,19 +639,17 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }, { passive: false });
 
-    modalImage.addEventListener('touchend', (event) => {
+    modalStage.addEventListener('touchend', (event) => {
         if (!imageTouch) return;
         const endedTouch = event.changedTouches[0];
         const isTap = !imageTouch.moved && event.touches.length === 0
             && Date.now() - imageTouch.time < 350 && endedTouch
             && Math.hypot(endedTouch.clientX - imageTouch.x, endedTouch.clientY - imageTouch.y) < 12;
-        if (!imageTouch.inside) {
+        if (!imageTouch.inside && isTap) {
             if (event.touches.length === 0) imageTouch = null;
-            if (isTap) {
-                event.preventDefault();
-                closeModal();
-                suppressClickUntil = Date.now() + 500;
-            }
+            event.preventDefault();
+            closeModal();
+            suppressClickUntil = Date.now() + 500;
             return;
         }
         if (event.touches.length < 2) {
@@ -607,6 +667,7 @@ document.addEventListener('DOMContentLoaded', () => {
             suppressClickUntil = Date.now() + 350;
         }
         if (isTap && event.changedTouches.length === 1) {
+            event.preventDefault();
             const touch = event.changedTouches[0];
             const now = Date.now();
             suppressClickUntil = now + 350;
@@ -616,7 +677,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (isZoomed) {
                     resetZoom({ animate: true });
                 } else {
-                    zoomTo(DOUBLE_TAP_ZOOM, touch.clientX, touch.clientY, { animate: true });
+                    zoomTo(doubleTapScale(), touch.clientX, touch.clientY, { animate: true });
                 }
                 suppressClickUntil = now + 500;
                 suppressSwipeUntil = now + 350;
@@ -629,7 +690,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }, { passive: false });
 
-    modalImage.addEventListener('touchcancel', () => {
+    modalStage.addEventListener('touchcancel', () => {
         imageTouch = null;
         panStart = null;
         pinchStart = null;
@@ -646,8 +707,9 @@ document.addEventListener('DOMContentLoaded', () => {
         if (e.key === 'ArrowLeft') navigate('prev');
     });
 
-    // ─── Block default page zoom gestures ────────────────────────────
-    document.addEventListener('gesturestart', (e) => e.preventDefault());
+    // Keep Safari's page zoom from competing with the photo gesture.
+    modal.addEventListener('gesturestart', (e) => e.preventDefault(), { passive: false });
+    modal.addEventListener('gesturechange', (e) => e.preventDefault(), { passive: false });
 
     // ─── Swipe to navigate (when not zoomed) ─────────────────────────
     let swipeStartX = 0;

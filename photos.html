@@ -2,13 +2,13 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <title>Photos — Poorbyportra</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
     <link rel="preconnect" href="https://res.cloudinary.com">
-    <link rel="stylesheet" href="style.css?v=photos-588-zoom">
+    <link rel="stylesheet" href="style.css?v=mobile-viewport-zoom-2">
 </head>
 <body>
     <main class="page">
@@ -30,7 +30,7 @@
 
     <div id="spinner" class="spinner" hidden></div>
 
-    <div id="modal" class="modal" aria-hidden="true">
+    <div id="modal" class="modal" role="dialog" aria-modal="true" aria-label="Photo viewer" aria-hidden="true">
         <button class="modal-close" aria-label="Close">×</button>
         <button class="modal-nav modal-nav-prev" aria-label="Previous">‹</button>
         <button class="modal-nav modal-nav-next" aria-label="Next">›</button>
@@ -40,7 +40,7 @@
     </div>
 
     <script src="data.js?v=photos-590"></script>
-    <script src="script.js?v=photos-588-zoom"></script>
+    <script src="script.js?v=mobile-viewport-zoom-2"></script>
     <script defer src="https://cloud.umami.is/script.js" data-website-id="406b2854-4498-4aec-bb01-87c014bbe6af"></script>
 </body>
 </html>
