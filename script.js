@@ -496,7 +496,33 @@ document.addEventListener('DOMContentLoaded', () => {
     let imageTouch = null;
     const swipeOffset = { x: 0, y: 0 };
     let slideAnimation = null;
-    let slideAnimationTimer = null;
+    let slideAnimationFrame = 0;
+    let gestureFrame = 0;
+    const SLIDE_SPRING_RATE = 12;
+
+    function queueZoom() {
+        if (gestureFrame) return;
+        gestureFrame = requestAnimationFrame(() => {
+            gestureFrame = 0;
+            applyZoom();
+        });
+    }
+
+    function recordTouchVelocity(touch) {
+        if (!imageTouch) return;
+        const now = performance.now();
+        imageTouch.samples.push({ x: touch.clientX, y: touch.clientY, time: now });
+        while (imageTouch.samples.length > 2 && now - imageTouch.samples[0].time > 80) {
+            imageTouch.samples.shift();
+        }
+        const first = imageTouch.samples[0];
+        const elapsed = Math.max(8, now - first.time);
+        imageTouch.velocityX = clamp((touch.clientX - first.x) / elapsed, -3, 3);
+        imageTouch.velocityY = clamp((touch.clientY - first.y) / elapsed, -3, 3);
+        imageTouch.lastX = touch.clientX;
+        imageTouch.lastY = touch.clientY;
+        imageTouch.lastTime = Date.now();
+    }
 
     function slideDistance() {
         return modalStage.clientWidth + 16;
@@ -557,9 +583,29 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function cancelSlideAnimation() {
-        clearTimeout(slideAnimationTimer);
-        slideAnimationTimer = null;
+        cancelAnimationFrame(slideAnimationFrame);
+        slideAnimationFrame = 0;
         slideAnimation = null;
+    }
+
+    function interruptSlideAnimation() {
+        if (!slideAnimation) return 0;
+        const animation = slideAnimation;
+        const position = swipeOffset.x;
+        if (isZoomed) {
+            finishSlideAnimation();
+            return 0;
+        }
+        if (animation.direction) {
+            const target = animation.target;
+            finishSlideAnimation();
+            swipeOffset.x = position - target;
+        } else {
+            cancelSlideAnimation();
+            swipeOffset.x = position;
+        }
+        applyZoom();
+        return swipeOffset.x;
     }
 
     function finishSlideAnimation() {
@@ -576,27 +622,48 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
-    function settleSwipe(direction = '') {
+    function advanceSlideAnimation(now) {
+        const animation = slideAnimation;
+        if (!animation) return;
+        const elapsed = Math.max(0, (now - animation.startTime) / 1000);
+        const displacement = animation.from - animation.target;
+        const springVelocity = animation.velocity + SLIDE_SPRING_RATE * displacement;
+        const decay = Math.exp(-SLIDE_SPRING_RATE * elapsed);
+        const position = animation.target + (displacement + springVelocity * elapsed) * decay;
+        const velocity = (animation.velocity - SLIDE_SPRING_RATE * springVelocity * elapsed) * decay;
+        swipeOffset.x = clamp(position, -slideDistance(), slideDistance());
+        applyZoom();
+        if ((Math.abs(position - animation.target) < 0.4 && Math.abs(velocity) < 8) || elapsed > 1) {
+            swipeOffset.x = animation.target;
+            finishSlideAnimation();
+        } else {
+            slideAnimationFrame = requestAnimationFrame(advanceSlideAnimation);
+        }
+    }
+
+    function settleSwipe(direction = '', releaseVelocity = 0) {
         cancelSlideAnimation();
         if (currentList.length < 2) {
             clearSwipe({ animate: true, settle: false });
             return;
         }
-        // Commit the dragged positions before starting the release animation.
-        slideAnimation = { direction };
-        applyZoom();
-        modalImage.getBoundingClientRect();
-        const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-        swipeOffset.x = direction ? (direction === 'next' ? -1 : 1) * slideDistance() : 0;
+        const target = direction ? (direction === 'next' ? -1 : 1) * slideDistance() : 0;
+        const remaining = target - swipeOffset.x;
+        let velocity = clamp(releaseVelocity * 1000, -1800, 1800);
+        if (Math.sign(velocity) === Math.sign(remaining)) {
+            velocity = Math.sign(velocity) * Math.min(Math.abs(velocity), Math.abs(remaining) * SLIDE_SPRING_RATE);
+        }
+        // A critically damped spring carries finger velocity into a soft stop.
+        slideAnimation = { direction, from: swipeOffset.x, target, velocity, startTime: performance.now() };
         modal.classList.add('is-dragging');
-        applyZoom({ animate: !reducedMotion });
-        if (reducedMotion) finishSlideAnimation();
-        else slideAnimationTimer = setTimeout(finishSlideAnimation, 260);
+        applyZoom();
+        if (Math.abs(remaining) < 0.4 || window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+            swipeOffset.x = target;
+            finishSlideAnimation();
+        } else {
+            slideAnimationFrame = requestAnimationFrame(advanceSlideAnimation);
+        }
     }
-
-    modalImage.addEventListener('transitionend', event => {
-        if (event.propertyName === 'transform') finishSlideAnimation();
-    });
 
     function clamp(value, min, max) {
         return Math.max(min, Math.min(max, value));
@@ -652,6 +719,8 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function applyZoom({ animate = false } = {}) {
+        cancelAnimationFrame(gestureFrame);
+        gestureFrame = 0;
         const transition = animate ? 'transform 0.22s cubic-bezier(0.22, 0.61, 0.36, 1)' : 'none';
         modalImage.style.transition = animate
             ? `opacity 0.25s ease, ${transition}`
@@ -726,7 +795,7 @@ document.addEventListener('DOMContentLoaded', () => {
         zoom.x += deltaX;
         zoom.y += deltaY;
         clampZoomPosition();
-        applyZoom();
+        queueZoom();
     }
 
     modalImage.addEventListener('click', (event) => {
@@ -744,16 +813,18 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     modalStage.addEventListener('touchstart', (event) => {
-        if (slideAnimation) finishSlideAnimation();
+        const carriedOffset = interruptSlideAnimation();
         if (event.touches.length === 1) {
             const touch = event.touches[0];
-            clearSwipe();
+            if (!carriedOffset) clearSwipe();
+            else modal.classList.add('is-dragging');
             imageTouch = {
                 x: touch.clientX, y: touch.clientY, time: Date.now(),
-                inside: isOnPhoto(touch.clientX, touch.clientY), moved: false,
-                axis: '', hadPinch: false, edgeDx: 0,
+                inside: isOnPhoto(touch.clientX, touch.clientY), moved: Boolean(carriedOffset),
+                axis: carriedOffset ? 'x' : '', hadPinch: false, edgeDx: 0, startSwipeX: carriedOffset,
                 lastX: touch.clientX, lastY: touch.clientY, lastTime: Date.now(),
-                velocityX: 0, velocityY: 0
+                velocityX: 0, velocityY: 0,
+                samples: [{ x: touch.clientX, y: touch.clientY, time: performance.now() }]
             };
         }
         if (event.touches.length === 2) {
@@ -761,7 +832,10 @@ document.addEventListener('DOMContentLoaded', () => {
             if (!base.width || !base.height) return;
             const center = midpoint(event.touches[0], event.touches[1]);
             event.preventDefault();
-            imageTouch ||= { x: center.x, y: center.y, time: Date.now() };
+            imageTouch ||= {
+                x: center.x, y: center.y, time: Date.now(), startSwipeX: 0,
+                samples: [{ x: center.x, y: center.y, time: performance.now() }]
+            };
             imageTouch.inside = true;
             imageTouch.moved = true;
             imageTouch.hadPinch = true;
@@ -804,7 +878,7 @@ document.addEventListener('DOMContentLoaded', () => {
             zoom.y = center.y - base.centerY - pinchStart.imageY * base.height * zoom.scale;
             if (zoom.scale > MIN_ZOOM + 0.01) ensureZoomSource();
             clampZoomPosition(base);
-            applyZoom();
+            queueZoom();
             suppressClickUntil = Date.now() + 500;
             return;
         }
@@ -812,12 +886,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (event.touches.length === 1) {
             const touch = event.touches[0];
             const now = Date.now();
-            const elapsed = Math.max(1, now - imageTouch.lastTime);
-            imageTouch.velocityX = (touch.clientX - imageTouch.lastX) / elapsed;
-            imageTouch.velocityY = (touch.clientY - imageTouch.lastY) / elapsed;
-            imageTouch.lastX = touch.clientX;
-            imageTouch.lastY = touch.clientY;
-            imageTouch.lastTime = now;
+            recordTouchVelocity(touch);
             const dx = touch.clientX - imageTouch.x;
             const dy = touch.clientY - imageTouch.y;
             if (isZoomed && panStart) {
@@ -835,7 +904,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     imageTouch.edgeDx += stepX - (zoom.x - previousX);
                     imageTouch.axis = 'edge-x';
                     swipeOffset.x = clamp(imageTouch.edgeDx * 0.35, -slideDistance(), slideDistance());
-                    applyZoom();
+                    queueZoom();
                 }
                 suppressClickUntil = now + 350;
                 return;
@@ -844,14 +913,14 @@ document.addEventListener('DOMContentLoaded', () => {
             event.preventDefault();
             if (!imageTouch.axis) imageTouch.axis = Math.abs(dx) > Math.abs(dy) ? 'x' : 'y';
             if (imageTouch.axis === 'x') {
-                swipeOffset.x = clamp(dx, -slideDistance(), slideDistance());
+                swipeOffset.x = clamp(imageTouch.startSwipeX + dx, -slideDistance(), slideDistance());
             } else {
                 swipeOffset.y = dy;
                 const progress = Math.min(1, Math.abs(dy) / Math.max(1, modalStage.clientHeight * 0.5));
                 modal.style.backgroundColor = `rgba(255, 255, 255, ${1 - progress * 0.8})`;
             }
             modal.classList.add('is-dragging');
-            applyZoom();
+            queueZoom();
             suppressClickUntil = now + 350;
         }
     }, { passive: false });
@@ -859,6 +928,10 @@ document.addEventListener('DOMContentLoaded', () => {
     modalStage.addEventListener('touchend', (event) => {
         if (!imageTouch) return;
         const endedTouch = event.changedTouches[0];
+        if (endedTouch && !event.touches.length
+            && (endedTouch.clientX !== imageTouch.lastX || endedTouch.clientY !== imageTouch.lastY)) {
+            recordTouchVelocity(endedTouch);
+        }
         if (!event.touches.length && endedTouch && !imageTouch.moved && !imageTouch.hadPinch && !isZoomed) {
             const dx = endedTouch.clientX - imageTouch.x;
             const dy = endedTouch.clientY - imageTouch.y;
@@ -866,8 +939,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 imageTouch.moved = true;
                 imageTouch.axis = Math.abs(dx) > Math.abs(dy) ? 'x' : 'y';
                 const elapsed = Math.max(1, Date.now() - imageTouch.time);
-                imageTouch.velocityX = dx / elapsed;
-                imageTouch.velocityY = dy / elapsed;
+                imageTouch.velocityX = clamp(dx / elapsed, -3, 3);
+                imageTouch.velocityY = clamp(dy / elapsed, -3, 3);
                 imageTouch.lastTime = Date.now();
             }
         }
@@ -880,24 +953,42 @@ document.addEventListener('DOMContentLoaded', () => {
             suppressClickUntil = Date.now() + 350;
             event.preventDefault();
             if (!gesture.hadPinch && endedTouch) {
-                const dx = gesture.axis === 'edge-x' ? gesture.edgeDx : endedTouch.clientX - gesture.x;
+                const dx = gesture.axis === 'edge-x' ? gesture.edgeDx
+                    : gesture.startSwipeX + endedTouch.clientX - gesture.x;
                 const dy = endedTouch.clientY - gesture.y;
                 const recent = Date.now() - gesture.lastTime < 120;
                 const horizontal = gesture.axis === 'x' || gesture.axis === 'edge-x';
                 const distance = horizontal ? Math.abs(dx) : Math.abs(dy);
-                const velocity = horizontal ? gesture.velocityX : gesture.velocityY;
+                const velocity = (horizontal ? gesture.velocityX : gesture.velocityY)
+                    * Math.exp(-Math.max(0, Date.now() - gesture.lastTime) / 60);
                 const displacement = horizontal ? dx : dy;
                 const limit = horizontal ? Math.min(60, modalStage.clientWidth * 0.15)
                     : Math.min(90, modalStage.clientHeight * 0.15);
-                const committed = distance >= limit || (distance >= 24 && recent
+                let committed = distance >= limit || (distance >= 24 && recent
                     && Math.abs(velocity) >= 0.35 && Math.sign(velocity) === Math.sign(displacement));
+                let pageDisplacement = dx;
+                if (horizontal) {
+                    const travel = Math.abs(endedTouch.clientX - gesture.x);
+                    if (gesture.startSwipeX && travel < 16) committed = false;
+                    else if (recent && Math.abs(velocity) >= 0.35 && travel >= 16) {
+                        const projected = dx + velocity * 180;
+                        committed = Math.abs(projected) >= Math.min(90, modalStage.clientWidth * 0.24)
+                            && (Math.sign(projected) === Math.sign(dx) || Boolean(gesture.startSwipeX));
+                        pageDisplacement = projected;
+                    }
+                }
                 if (gesture.axis && committed) {
-                    if (horizontal) settleSwipe(dx < 0 ? 'next' : 'prev');
+                    if (horizontal) settleSwipe(pageDisplacement < 0 ? 'next' : 'prev',
+                        gesture.axis === 'edge-x' ? velocity * 0.35 : velocity);
                     else closeModal();
                     return;
                 }
             }
-            clearSwipe({ animate: true });
+            if (gesture.axis === 'x' || gesture.axis === 'edge-x') {
+                settleSwipe('', gesture.velocityX * Math.exp(-Math.max(0, Date.now() - gesture.lastTime) / 60));
+            } else {
+                clearSwipe({ animate: true });
+            }
             return;
         }
         const isTap = !imageTouch.moved && event.touches.length === 0
