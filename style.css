@@ -190,6 +190,8 @@ button {
 }
 
 .modal.show { display: flex; }
+.modal.is-dragging .modal-nav,
+.modal.is-dragging .modal-close { opacity: 0; pointer-events: none; }
 
 body.viewer-open {
     position: fixed;
