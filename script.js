@@ -19,6 +19,19 @@ document.addEventListener('DOMContentLoaded', () => {
     const modalPrev = document.querySelector('.modal-nav-prev');
     const modalNext = document.querySelector('.modal-nav-next');
     const spinner = document.getElementById('spinner');
+    const adjacentSlides = [-1, 1].map(direction => {
+        const element = document.createElement('div');
+        element.className = 'modal-adjacent';
+        element.dataset.direction = direction < 0 ? 'prev' : 'next';
+        element.setAttribute('aria-hidden', 'true');
+        element.hidden = true;
+        const image = document.createElement('img');
+        image.alt = '';
+        image.decoding = 'async';
+        element.appendChild(image);
+        modalStage.appendChild(element);
+        return { direction, element, image, filename: '', generation: 0, promoted: false };
+    });
 
     // ─── Cloudinary URLs ─────────────────────────────────────────────
     const CLOUDINARY_BASE = 'https://res.cloudinary.com/dyy8mqxwi/image/upload/';
@@ -260,6 +273,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function syncViewerViewport() {
         if (!modal.classList.contains('show')) return;
+        if (slideAnimation) finishSlideAnimation();
         const viewport = window.visualViewport;
         modal.style.setProperty('--viewer-top', `${viewport?.offsetTop || 0}px`);
         modal.style.setProperty('--viewer-left', `${viewport?.offsetLeft || 0}px`);
@@ -281,7 +295,7 @@ document.addEventListener('DOMContentLoaded', () => {
     window.visualViewport?.addEventListener('resize', scheduleViewportSync);
     window.visualViewport?.addEventListener('scroll', scheduleViewportSync);
 
-    function showModalImage() {
+    function showModalImage(sourceHint = '') {
         const data = currentList[modalIndex];
         if (!data) return;
         if (prefetched.has(data.filename)) debugStats.hits++;
@@ -309,7 +323,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (loader.complete && loader.naturalWidth) {
             showPreview();
         } else {
-            modalImage.src = thumbnail?.complete && thumbnail.naturalWidth ? thumbnail.currentSrc : loader.src;
+            modalImage.src = sourceHint || (thumbnail?.complete && thumbnail.naturalWidth ? thumbnail.currentSrc : loader.src);
             loader.addEventListener('load', showPreview, { once: true });
             loader.addEventListener('error', () => {
                 if (previewGeneration === generation) loadDisplaySource(data.filename, 'high');
@@ -372,6 +386,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function closeModal() {
+        cancelSlideAnimation();
         currentModalFilename = '';
         previewGeneration++;
         clearTimeout(nearbyLoadTimer);
@@ -392,14 +407,15 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
-    function navigate(dir) {
+    function navigate(dir, sourceHint = '') {
+        cancelSlideAnimation();
         if (currentList.length === 0) return;
         if (dir === 'next') {
             modalIndex = (modalIndex + 1) % currentList.length;
         } else {
             modalIndex = (modalIndex - 1 + currentList.length) % currentList.length;
         }
-        showModalImage();
+        showModalImage(sourceHint);
         syncHashToCurrent();
 
         navHistory.push(dir);
@@ -479,6 +495,108 @@ document.addEventListener('DOMContentLoaded', () => {
     let suppressClickUntil = 0;
     let imageTouch = null;
     const swipeOffset = { x: 0, y: 0 };
+    let slideAnimation = null;
+    let slideAnimationTimer = null;
+
+    function slideDistance() {
+        return modalStage.clientWidth + 16;
+    }
+
+    function hideAdjacentSlides() {
+        for (const slide of adjacentSlides) {
+            slide.generation++;
+            slide.filename = '';
+            slide.promoted = false;
+            slide.element.hidden = true;
+            slide.element.removeAttribute('data-filename');
+            slide.image.removeAttribute('src');
+        }
+    }
+
+    function renderAdjacentSlides(transition) {
+        if (currentList.length < 2) return;
+        if (!swipeOffset.x && !slideAnimation) {
+            for (const slide of adjacentSlides) {
+                if (!slide.element.hidden) {
+                    slide.element.style.transition = transition;
+                    slide.element.style.transform = `translateX(${slide.direction * slideDistance()}px)`;
+                }
+            }
+            return;
+        }
+        for (const slide of adjacentSlides) {
+            const index = (modalIndex + slide.direction + currentList.length) % currentList.length;
+            const filename = currentList[index].filename;
+            if (slide.filename !== filename) {
+                slide.filename = filename;
+                slide.element.dataset.filename = filename;
+                slide.generation++;
+                const cached = previewCache.get(previewSrc(filename));
+                const thumbnail = thumbnails.get(filename);
+                slide.image.fetchPriority = 'low';
+                slide.image.src = cached?.complete && cached.naturalWidth ? cached.src
+                    : thumbnail?.complete && thumbnail.naturalWidth ? thumbnail.currentSrc : thumbSrc(filename);
+            }
+            slide.element.hidden = false;
+            slide.element.style.transition = transition;
+            slide.element.style.transform = `translateX(${slide.direction * slideDistance() + swipeOffset.x}px)`;
+            const incoming = Math.sign(swipeOffset.x) === -slide.direction;
+            if (incoming && !slide.promoted) {
+                slide.promoted = true;
+                const generation = slide.generation;
+                const loader = previewLoader(filename, 'high');
+                const upgrade = () => {
+                    if (slide.generation === generation && slide.filename === filename && loader.naturalWidth) {
+                        slide.image.src = loader.src;
+                    }
+                };
+                if (loader.complete && loader.naturalWidth) upgrade();
+                else loader.addEventListener('load', upgrade, { once: true });
+            }
+        }
+    }
+
+    function cancelSlideAnimation() {
+        clearTimeout(slideAnimationTimer);
+        slideAnimationTimer = null;
+        slideAnimation = null;
+    }
+
+    function finishSlideAnimation() {
+        const animation = slideAnimation;
+        if (!animation) return;
+        cancelSlideAnimation();
+        if (animation.direction && modal.classList.contains('show')) {
+            const incoming = adjacentSlides.find(slide => slide.direction === (animation.direction === 'next' ? 1 : -1));
+            const sourceHint = incoming?.image.complete && incoming.image.naturalWidth
+                ? incoming.image.currentSrc || incoming.image.src : '';
+            navigate(animation.direction, sourceHint);
+        } else {
+            clearSwipe();
+        }
+    }
+
+    function settleSwipe(direction = '') {
+        cancelSlideAnimation();
+        if (currentList.length < 2) {
+            clearSwipe({ animate: true, settle: false });
+            return;
+        }
+        // Commit the dragged positions before starting the release animation.
+        slideAnimation = { direction };
+        applyZoom();
+        modalImage.getBoundingClientRect();
+        const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        swipeOffset.x = direction ? (direction === 'next' ? -1 : 1) * slideDistance() : 0;
+        modal.classList.add('is-dragging');
+        applyZoom({ animate: !reducedMotion });
+        if (reducedMotion) finishSlideAnimation();
+        else slideAnimationTimer = setTimeout(finishSlideAnimation, 260);
+    }
+
+    modalImage.addEventListener('transitionend', event => {
+        if (event.propertyName === 'transform') finishSlideAnimation();
+    });
 
     function clamp(value, min, max) {
         return Math.max(min, Math.min(max, value));
@@ -534,19 +652,27 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function applyZoom({ animate = false } = {}) {
+        const transition = animate ? 'transform 0.22s cubic-bezier(0.22, 0.61, 0.36, 1)' : 'none';
         modalImage.style.transition = animate
-            ? 'opacity 0.25s ease, transform 0.22s ease'
+            ? `opacity 0.25s ease, ${transition}`
             : 'opacity 0.25s ease';
         modalImage.style.transform = isZoomed || swipeOffset.x || swipeOffset.y
             ? `translate(${zoom.x + swipeOffset.x}px, ${zoom.y + swipeOffset.y}px) scale(${zoom.scale})`
             : 'none';
         modalImage.style.cursor = isZoomed ? 'zoom-out' : 'zoom-in';
         modal.classList.toggle('is-zoomed', isZoomed);
+        renderAdjacentSlides(transition);
     }
 
-    function clearSwipe({ animate = false } = {}) {
+    function clearSwipe({ animate = false, settle = true } = {}) {
+        if (animate && settle && swipeOffset.x && !swipeOffset.y) {
+            settleSwipe();
+            return;
+        }
+        cancelSlideAnimation();
         swipeOffset.x = 0;
         swipeOffset.y = 0;
+        hideAdjacentSlides();
         modal.classList.remove('is-dragging');
         modal.style.removeProperty('background-color');
         applyZoom({ animate });
@@ -618,6 +744,7 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     modalStage.addEventListener('touchstart', (event) => {
+        if (slideAnimation) finishSlideAnimation();
         if (event.touches.length === 1) {
             const touch = event.touches[0];
             clearSwipe();
@@ -707,7 +834,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (!imageTouch.hadPinch && Math.abs(dx) > Math.abs(dy) * 1.15) {
                     imageTouch.edgeDx += stepX - (zoom.x - previousX);
                     imageTouch.axis = 'edge-x';
-                    swipeOffset.x = imageTouch.edgeDx * 0.35;
+                    swipeOffset.x = clamp(imageTouch.edgeDx * 0.35, -slideDistance(), slideDistance());
                     applyZoom();
                 }
                 suppressClickUntil = now + 350;
@@ -717,7 +844,7 @@ document.addEventListener('DOMContentLoaded', () => {
             event.preventDefault();
             if (!imageTouch.axis) imageTouch.axis = Math.abs(dx) > Math.abs(dy) ? 'x' : 'y';
             if (imageTouch.axis === 'x') {
-                swipeOffset.x = dx;
+                swipeOffset.x = clamp(dx, -slideDistance(), slideDistance());
             } else {
                 swipeOffset.y = dy;
                 const progress = Math.min(1, Math.abs(dy) / Math.max(1, modalStage.clientHeight * 0.5));
@@ -765,7 +892,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 const committed = distance >= limit || (distance >= 24 && recent
                     && Math.abs(velocity) >= 0.35 && Math.sign(velocity) === Math.sign(displacement));
                 if (gesture.axis && committed) {
-                    if (horizontal) navigate(dx < 0 ? 'next' : 'prev');
+                    if (horizontal) settleSwipe(dx < 0 ? 'next' : 'prev');
                     else closeModal();
                     return;
                 }

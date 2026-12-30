@@ -203,6 +203,7 @@ body.viewer-open {
 }
 
 .modal-stage {
+    position: relative;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -212,6 +213,22 @@ body.viewer-open {
     height: 100%;
     overflow: hidden;
     touch-action: none;
+}
+
+.modal-adjacent {
+    position: absolute;
+    inset: 0;
+    background: var(--color-bg);
+    pointer-events: none;
+}
+
+.modal-adjacent img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    user-select: none;
+    -webkit-user-drag: none;
 }
 
 .modal-image {
